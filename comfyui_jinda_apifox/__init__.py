@@ -524,7 +524,7 @@ class Sora2TextToVideo:
 
     def generate(self, prompt, model, api_key, filename_prefix, status_url="", timeout_seconds=300, poll_interval_seconds=5.0):
         prompt = ensure_prompt_text(prompt)
-        payload = {"prompt": prompt, "model": model, "size": normalize_size(None)}
+        payload = {"prompt": prompt, "model": model}
         try:
             vid, status_from_create = submit_sora_job(api_key, payload=payload)
         except Exception as e:
@@ -552,13 +552,14 @@ class Sora2ImageToVideo:
     def INPUT_TYPES(cls):
         return {
             "required": {
-                "image": ("IMAGE",),
                 "prompt": ("STRING", {"default": "镜头运动：45° 倾视角起步，以 15°/秒向正立面平移", "multiline": True}),
                 "model": (SORA2_MODELS, {"default": "sora-2-yijia"}),
                 "api_key": ("STRING", {"default": "sk-xxxxx"}),
                 "filename_prefix": ("STRING", {"default": "sora2_img2vid"}),
             },
             "optional": {
+                "image": ("IMAGE",),
+                "image_url": ("STRING", {"default": ""}),
                 "status_url": ("STRING", {"default": ""}),
                 "timeout_seconds": ("INT", {"default": 300}),
                 "poll_interval_seconds": ("FLOAT", {"default": 5.0, "min": 0.5, "max": 600.0, "step": 0.5}),
@@ -575,59 +576,68 @@ class Sora2ImageToVideo:
     FUNCTION = "generate"
     CATEGORY = "Sora2/Video"
 
-    def generate(self, image, prompt, model, api_key, filename_prefix, status_url="", timeout_seconds=300, poll_interval_seconds=5.0):
+    def generate(self, image=None, prompt="", model="", api_key="", filename_prefix="", image_url="", status_url="", timeout_seconds=300, poll_interval_seconds=5.0):
         prompt = ensure_prompt_text(prompt)
-        src = to_pil(image)
-        b64 = image_to_base64_png(src)
-        data_url = f"data:image/png;base64,{b64}"
         size_value = normalize_size(None)
-
+        base_payload = {"prompt": prompt, "model": model, "size": size_value}
         vid = ""
         status_from_create: Optional[str] = None
         first_error: Optional[str] = None
 
-        buf = io.BytesIO()
-        src.save(buf, format="PNG")
-        buf.seek(0)
-        img_bytes = buf.getvalue()
-
-        def file_tuple(field: str):
-            return (f"{field}.png", io.BytesIO(img_bytes), "image/png")
-
-        files = {
-            "image": file_tuple("image"),
-            "input_reference": file_tuple("input_reference"),
-            "reference_image": file_tuple("reference_image"),
-        }
-        mp_data = {
-            "prompt": prompt,
-            "model": model,
-            "size": size_value,
-            "image_base64": b64,
-            "image_data_url": data_url,
-        }
-        try:
-            vid, status_from_create = submit_sora_job(api_key, payload=mp_data, files=files, json_payload=False)
-        except Exception as e:
-            first_error = safe_err(e, api_key)
-
-        if not vid:
-            json_payload = {
-                "prompt": prompt,
-                "model": model,
-                "image": data_url,
-                "image_base64": b64,
-                "input_reference": data_url,
-                "reference_image": data_url,
-                "size": size_value,
-            }
+        image_url = (image_url or "").strip()
+        if image_url.startswith("http"):
+            json_payload = {**base_payload, "image_url": image_url}
             try:
                 vid, status_from_create = submit_sora_job(api_key, payload=json_payload)
             except Exception as e:
-                err_msg = f"创建图生视频任务失败: {safe_err(e, api_key)}"
-                if first_error:
-                    err_msg += f"；先前 multipart 失败原因：{first_error}"
-                raise RuntimeError(err_msg)
+                raise RuntimeError(f"创建图生视频任务失败: {safe_err(e, api_key)}")
+        else:
+            if image is None:
+                raise RuntimeError("未提供图像输入，也未填写 image_url。请至少选择一种方式。")
+            try:
+                src = to_pil(image)
+            except Exception as e:
+                raise RuntimeError(f"图像处理失败: {safe_err(e, api_key)}")
+
+            buf = io.BytesIO()
+            src.save(buf, format="PNG")
+            buf.seek(0)
+            img_bytes = buf.getvalue()
+            b64 = base64.b64encode(img_bytes).decode("utf-8")
+            data_url = f"data:image/png;base64,{b64}"
+
+            def file_tuple(field: str):
+                return (f"{field}.png", io.BytesIO(img_bytes), "image/png")
+
+            files = {
+                "image": file_tuple("image"),
+                "input_reference": file_tuple("input_reference"),
+                "reference_image": file_tuple("reference_image"),
+            }
+            mp_data = {**base_payload, "image_base64": b64, "image_data_url": data_url}
+
+            try:
+                vid, status_from_create = submit_sora_job(
+                    api_key, payload=mp_data, files=files, json_payload=False
+                )
+            except Exception as e:
+                first_error = safe_err(e, api_key)
+
+            if not vid:
+                json_payload = {
+                    **base_payload,
+                    "image": data_url,
+                    "image_base64": b64,
+                    "input_reference": data_url,
+                    "reference_image": data_url,
+                }
+                try:
+                    vid, status_from_create = submit_sora_job(api_key, payload=json_payload)
+                except Exception as e:
+                    err_msg = f"创建图生视频任务失败: {safe_err(e, api_key)}"
+                    if first_error:
+                        err_msg += f"；先前 multipart 失败原因：{first_error}"
+                    raise RuntimeError(err_msg)
 
         print(f"[Sora2] 图生视频任务创建成功，id={vid}，开始轮询（最长{timeout_seconds}s）")
         status_final = status_url or status_from_create
@@ -874,4 +884,4 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "Sora2TextToVideo": "Sora2 文生视频",
     "Sora2ImageToVideo": "Sora2 图生视频",
     "Sora2VideoUnified": "Sora2 文/图生视频 (切换)",
-} 
+}
